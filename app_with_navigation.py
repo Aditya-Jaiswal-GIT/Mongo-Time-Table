@@ -13,6 +13,9 @@ import pandas as pd
 from pymongo.errors import DuplicateKeyError as IntegrityError
 import warnings
 
+# Suppress MongoDB schema migration warnings
+warnings.filterwarnings('ignore', message='ensure_column skipped for MongoDB')
+
 def time_to_minutes(time_str):
     """Convert time string (HH:MM) to minutes since midnight"""
     h, m = map(int, time_str.split(':'))
@@ -44,6 +47,45 @@ def hydrate_default_faculty_values():
     if updated:
         db.session.commit()
 
+def validate_faculty_availability(availability_data):
+    """
+    Validates that faculty is available for at least 70% of total periods.
+    Returns (is_valid, error_message, availability_percentage)
+    """
+    # Get period configuration
+    period_config = PeriodConfig.query.first()
+    if not period_config:
+        # Use default values if no config exists
+        periods_per_day = 8
+        days_of_week = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']
+    else:
+        periods_per_day = period_config.periods_per_day
+        days_of_week = [d.strip() for d in period_config.days_of_week.split(',')]
+    
+    total_periods = periods_per_day * len(days_of_week)
+    min_required_periods = math.ceil(total_periods * 0.70)  # 70% threshold
+    
+    # Parse availability data
+    if isinstance(availability_data, str):
+        try:
+            availability_data = json.loads(availability_data)
+        except:
+            availability_data = {}
+    
+    # Count available periods
+    available_periods = 0
+    for day in days_of_week:
+        if day in availability_data:
+            available_periods += len(availability_data[day])
+    
+    availability_percentage = (available_periods / total_periods * 100) if total_periods > 0 else 0
+    
+    if available_periods < min_required_periods:
+        error_msg = f"Faculty must be available for at least 70% of periods. Currently available for {available_periods}/{total_periods} periods ({availability_percentage:.1f}%). Minimum required: {min_required_periods} periods."
+        return False, error_msg, availability_percentage
+    
+    return True, None, availability_percentage
+
 def create_faculty_profile(payload):
     username = payload.get('username', '').strip() or None
     raw_password = payload.get('password', '').strip()
@@ -74,8 +116,11 @@ def create_faculty_profile(payload):
             db.session.flush()
 
     availability_payload = payload.get('availability', '{}')
-    if isinstance(availability_payload, dict):
+    # Sanitize availability: allow dict/list -> JSON; else ensure string JSON object
+    if isinstance(availability_payload, (dict, list)):
         availability_payload = json.dumps(availability_payload)
+    elif not isinstance(availability_payload, str):
+        availability_payload = '{}'
 
     expertise_payload = normalize_comma_list(payload.get('expertise', []))
 
@@ -579,6 +624,13 @@ def faculty():
 @admin_required
 def add_faculty():
     data = request.json
+    
+    # Validate availability meets 70% threshold
+    availability = data.get('availability', '{}')
+    is_valid, error_msg, percentage = validate_faculty_availability(availability)
+    if not is_valid:
+        return jsonify({'success': False, 'error': error_msg}), 400
+    
     try:
         faculty, generated_password = create_faculty_profile(data)
     except ValueError as exc:
@@ -613,11 +665,19 @@ def update_own_availability():
         return jsonify({'success': False, 'error': 'Profile not linked to faculty record'}), 404
     data = request.json or {}
     availability_payload = data.get('availability', {})
-    if isinstance(availability_payload, dict):
+    
+    # Validate availability meets 70% threshold
+    is_valid, error_msg, percentage = validate_faculty_availability(availability_payload)
+    if not is_valid:
+        return jsonify({'success': False, 'error': error_msg}), 400
+    
+    if isinstance(availability_payload, (dict, list)):
         availability_payload = json.dumps(availability_payload)
+    elif not isinstance(availability_payload, str):
+        availability_payload = '{}'
     faculty.availability = availability_payload
     db.session.commit()
-    return jsonify({'success': True})
+    return jsonify({'success': True, 'message': f'Availability saved successfully ({percentage:.1f}% available)'})
 
 @app.route('/faculty/import', methods=['POST'])
 @admin_required
@@ -648,6 +708,11 @@ def import_faculty():
         min_hours = parse_int(row_data.get('min_hours_per_week'), 4)
         max_hours = parse_int(row_data.get('max_hours_per_week'), 16)
 
+        raw_availability = row_data.get('availability', '{}')
+        if isinstance(raw_availability, (dict, list)):
+            raw_availability = json.dumps(raw_availability)
+        elif not isinstance(raw_availability, str):
+            raw_availability = '{}'
         payload = {
             'name': name,
             'email': email,
@@ -656,8 +721,19 @@ def import_faculty():
             'password': str(row_data.get('password', '')).strip(),
             'min_hours_per_week': min_hours,
             'max_hours_per_week': max_hours,
-            'availability': row_data.get('availability', '{}')
+            'availability': raw_availability
         }
+
+        # Validate availability meets 70% threshold
+        availability = payload.get('availability', '{}')
+        if isinstance(availability, (dict, list)):
+            availability = availability
+        elif not isinstance(availability, str):
+            availability = '{}'
+        is_valid, error_msg, percentage = validate_faculty_availability(availability)
+        if not is_valid:
+            # Skip this faculty member and continue with others
+            continue
 
         faculty = Faculty.query.filter_by(username=username).first()
         if faculty:
@@ -666,6 +742,9 @@ def import_faculty():
             faculty.expertise = ','.join(expertise)
             faculty.min_hours_per_week = min_hours
             faculty.max_hours_per_week = max_hours
+            # Only update availability if it passes validation
+            if is_valid:
+                faculty.availability = availability if isinstance(availability, str) else json.dumps(availability)
             updated += 1
             continue
 
@@ -766,19 +845,23 @@ def student_groups():
     raw_groups = StudentGroup.query.all()
     groups = []
     for g in raw_groups:
+        # Safely obtain batches list; some legacy records may have a mis-typed 'batche' field
+        batches_raw = getattr(g, 'batches', None)
+        if batches_raw is None:
+            batches_raw = getattr(g, 'batche', None)
         batches = []
-        if g.batches:
+        if batches_raw:
             try:
-                parsed = json.loads(g.batches)
+                parsed = json.loads(batches_raw) if isinstance(batches_raw, str) else batches_raw
                 if isinstance(parsed, list):
                     batches = parsed
             except Exception:
                 batches = []
         groups.append({
-            'id': g.id,
-            'name': g.name,
-            'description': g.description,
-            'total_students': g.total_students,
+            'id': getattr(g, 'id', None),
+            'name': getattr(g, 'name', ''),
+            'description': getattr(g, 'description', ''),
+            'total_students': getattr(g, 'total_students', 0),
             'batches': batches
         })
     return render_template('student_groups.html', groups=groups, user=user)
@@ -886,58 +969,69 @@ def timetable():
     teacher_availability = {}
     if faculty_profile and faculty_profile.availability:
         try:
-            teacher_availability = json.loads(faculty_profile.availability)
-        except json.JSONDecodeError:
+            # Ensure availability is a string before parsing
+            avail_data = faculty_profile.availability
+            if isinstance(avail_data, str):
+                teacher_availability = json.loads(avail_data)
+            elif isinstance(avail_data, dict):
+                teacher_availability = avail_data
+            else:
+                # If it's something else (float, int, etc.), reset to empty
+                teacher_availability = {}
+        except (json.JSONDecodeError, TypeError, ValueError):
             teacher_availability = {}
 
     # Provide data needed for manual assignments UI (serialize to plain dicts)
     raw_student_groups = StudentGroup.query.all()
     student_groups_list = []
     for g in raw_student_groups:
+        batches_raw = getattr(g, 'batches', None)
+        if batches_raw is None:
+            batches_raw = getattr(g, 'batche', None)
         batches = []
-        if g.batches:
+        if batches_raw:
             try:
-                parsed = json.loads(g.batches)
+                parsed = json.loads(batches_raw) if isinstance(batches_raw, str) else batches_raw
                 if isinstance(parsed, list):
                     batches = parsed
             except Exception:
                 batches = []
         student_groups_list.append({
-            'id': g.id,
-            'name': g.name,
-            'description': g.description,
-            'total_students': g.total_students,
+            'id': getattr(g, 'id', None),
+            'name': getattr(g, 'name', ''),
+            'description': getattr(g, 'description', ''),
+            'total_students': getattr(g, 'total_students', 0),
             'batches': batches
         })
 
     courses_list = []
     for c in Course.query.all():
         courses_list.append({
-            'id': c.id,
-            'code': c.code,
-            'name': c.name,
-            'credits': c.credits,
-            'hours_per_week': c.hours_per_week,
-            'course_type': c.course_type
+            'id': getattr(c, 'id', None),
+            'code': getattr(c, 'code', ''),
+            'name': getattr(c, 'name', ''),
+            'credits': getattr(c, 'credits', 0),
+            'hours_per_week': getattr(c, 'hours_per_week', 0),
+            'course_type': getattr(c, 'course_type', 'lecture')
         })
 
     faculty_list = []
     for f in Faculty.query.all():
         faculty_list.append({
-            'id': f.id,
-            'name': f.name,
-            'email': f.email,
-            'expertise': f.expertise
+            'id': getattr(f, 'id', None),
+            'name': getattr(f, 'name', ''),
+            'email': getattr(f, 'email', ''),
+            'expertise': getattr(f, 'expertise', '')
         })
 
     rooms_list = []
     for r in Room.query.all():
         rooms_list.append({
-            'id': r.id,
-            'name': r.name,
-            'capacity': r.capacity,
-            'room_type': r.room_type,
-            'tags': r.tags
+            'id': getattr(r, 'id', None),
+            'name': getattr(r, 'name', ''),
+            'capacity': getattr(r, 'capacity', 0),
+            'room_type': getattr(r, 'room_type', 'classroom'),
+            'tags': getattr(r, 'tags', '')
         })
 
     return render_template('timetable.html', 
@@ -1213,6 +1307,28 @@ def export_timetable():
     )
 
 if __name__ == '__main__':
-    app.run(debug=True, port=5000)
+    # Run with reloader disabled to avoid Windows socket errors
+    # Add one-time cleanup: normalize faculty availability types
+    try:
+        fixed = 0
+        for f in Faculty.query.all():
+            raw = getattr(f, 'availability', None)
+            if raw and not isinstance(raw, str):
+                if isinstance(raw, (dict, list)):
+                    f.availability = json.dumps(raw)
+                else:
+                    f.availability = '{}'
+                fixed += 1
+            elif raw is None:
+                f.availability = '{}'
+                fixed += 1
+        if fixed:
+            db.session.commit()
+            print(f"Normalized availability for {fixed} faculty records.")
+    except Exception as e:
+        print(f"Availability normalization skipped due to error: {e}")
+    app.run(debug=True, port=5000, use_reloader=False, threaded=True)
+
+
 
 

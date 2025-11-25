@@ -191,12 +191,19 @@ class TimetableGenerator:
             if not faculty.availability:
                 availability[faculty.id] = set(slot_by_id.keys())
                 continue
-
-            try:
-                availability_json = json.loads(faculty.availability)
-            except json.JSONDecodeError:
-                availability[faculty.id] = set(slot_by_id.keys())
-                continue
+            raw_avail = faculty.availability
+            # Normalize availability into a dict: if malformed -> allow all slots
+            if isinstance(raw_avail, dict):
+                availability_json = raw_avail
+            else:
+                try:
+                    if not isinstance(raw_avail, str):
+                        # Non-string (float/int/None) -> treat as empty
+                        raise TypeError('Non-string availability payload')
+                    availability_json = json.loads(raw_avail) if raw_avail.strip() else {}
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    availability[faculty.id] = set(slot_by_id.keys())
+                    continue
 
             allowed_slots: Set[int] = set()
             for day, periods in availability_json.items():

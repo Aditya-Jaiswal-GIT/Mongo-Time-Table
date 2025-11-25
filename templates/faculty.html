@@ -143,6 +143,9 @@
                             <input type="number" class="form-control" name="max_hours_per_week" value="16" min="1">
                         </div>
                     </div>
+                    <div class="alert alert-info mb-0">
+                        <i class="bi bi-info-circle"></i> <strong>Note:</strong> Faculty must be available for at least <strong>70% of total periods</strong> to ensure adequate scheduling. You can set availability after creation in the timetable view.
+                    </div>
                 </form>
             </div>
             <div class="modal-footer">
@@ -225,12 +228,17 @@
             .then(data => {
                 if (data.success) {
                     if (data.generated_password) {
-                        alert(`Auto-generated password for ${payload.username}: ${data.generated_password}`);
+                        alert(`✓ Faculty added successfully!\n\nAuto-generated password for ${payload.username}: ${data.generated_password}\n\nPlease share this with the faculty member securely.`);
+                    } else {
+                        alert('✓ Faculty added successfully!');
                     }
                     location.reload();
                 } else {
-                    alert('Error: ' + (data.error || 'Failed to add faculty'));
+                    alert('❌ Error: ' + (data.error || 'Failed to add faculty'));
                 }
+            })
+            .catch(err => {
+                alert('❌ Network error: ' + err.message);
             });
     }
 
