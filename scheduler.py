@@ -183,7 +183,7 @@ class TimetableGenerator:
                 seniority[faculty.id] = (max_h - min_val) / (max_val - min_val)
         
         return seniority
-
+# branch
     def _build_faculty_availability_map(self, faculty_list: List[Faculty], slot_by_id: Dict[int, TimeSlot]):
         """Constraint 3: Build availability map with preference scoring"""
         availability = {}
